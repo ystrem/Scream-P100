@@ -12,7 +12,9 @@ set -u
 D=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$D/m5n}
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
-[ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
+# p40: a machine with 31 GiB cannot have 30 free. M5N_BUILD_MIN_GIB: the least free RAM to start with (30), M5N_BUILD_STOP_GIB: nvcc stops under it (20)
+MIN_GIB=${M5N_BUILD_MIN_GIB:-30}; STOP_GIB=${M5N_BUILD_STOP_GIB:-20}
+[ "$(avail)" -lt "$MIN_GIB" ] && { echo "build: only $(avail) GiB free (of $MIN_GIB), no build"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}
 ARCH=${ARCH:-sm_60}
 [[ "$ARCH" =~ ^sm_[0-9]+$ ]] || { echo "build: ARCH=$ARCH: sm_60 (the default) or sm_61"; exit 1; }
@@ -43,7 +45,7 @@ rm -f "$OUT.new"
 (renice -n 5 $BASHPID > /dev/null; steps > "$OUT.log" 2>&1) &
 P=$!
 while kill -0 $P 2>/dev/null; do
-  if [ "$(avail)" -lt 20 ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi
+  if [ "$(avail)" -lt "$STOP_GIB" ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi
   sleep 2
 done
 wait $P || echo "build: failed, see $OUT.log"
