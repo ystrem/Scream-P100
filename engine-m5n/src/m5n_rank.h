@@ -19,6 +19,10 @@ struct Rank {
     long seen = 0;                // block 0's tokens so far
     std::vector<float> S, inv;    // [nb][ne] use counts in units that grow with every token (its weight w), [nb] 1 / the block's sum of weights
     std::vector<double> w, W;
+    // M5N_FIX (p40): pinned[key]: the half has a slot for good (it takes no part in plan / quota; its slot is never a seat); tally: M5N_FIX_DUMP's counts
+    std::vector<char> pinned;
+    std::vector<unsigned>* tally = nullptr;
+    bool pin(int key) const { return !pinned.empty() && pinned[(size_t) key]; }
     void init(int blocks, int experts, int picks) {
         nb = blocks, ne = experts, tk = picks, seen = 0;
         S.assign((size_t) nb * ne, 0.f), inv.assign((size_t) nb, 0.f), w.assign((size_t) nb, 1.), W.assign((size_t) nb, 0.);
@@ -33,6 +37,8 @@ struct Rank {
             x *= g, X += x;
             const float f = (float) x;
             for (int k = 0; k < tk; ++k) s[picks[k]] += f;
+            if (tally)
+                for (int k = 0; k < tk; ++k) ++(*tally)[(size_t) b * ne + picks[k]];
             if (x > 1e12) {   // (every ~40 half-lives) the units back to 1
                 const float z = (float) (1. / x);
                 for (int e = 0; e < ne; ++e) s[e] = s[e] > x * 1e-24 ? s[e] * z : 0.f;   // (no denormals)
@@ -65,6 +71,8 @@ struct Rank {
             if (k < 0) eff[(size_t) s] = -1.f;
             else at[(size_t) k] = s, eff[(size_t) s] = p(k) * ahead;
         }
+        for (int s = 0; s < slots; ++s)   // M5N_FIX: a fixed half is there, its slot stays BUSY
+            if (L.fixed(s)) at[(size_t) L.owner[(size_t) s]] = s;
         open = true;
     }
     // used: block b's experts used in this chunk; mine[u]: its slot or -1. out: (u, slot): a missing half takes the slot of the half with the lowest p, an
@@ -78,7 +86,7 @@ struct Rank {
         const int nu = (int) used.size();
         mine.assign((size_t) nu, -1);
         for (int e = 0; e < ne; ++e)
-            if (a[e] >= 0) eff[(size_t) a[e]] = s[e] * iv;
+            if (a[e] >= 0 && !L.fixed(a[e])) eff[(size_t) a[e]] = s[e] * iv;
         for (int u = 0; u < nu; ++u) {
             const int e = used[(size_t) u], q = a[e];
             mine[(size_t) u] = q;
@@ -102,7 +110,7 @@ struct Rank {
             }
         }
         for (int u = 0; u < nu; ++u)
-            if (const int q = mine[(size_t) u]; q >= 0) eff[(size_t) q] = s[used[(size_t) u]] * iv;
+            if (const int q = mine[(size_t) u]; q >= 0 && !L.fixed(q)) eff[(size_t) q] = s[used[(size_t) u]] * iv;
     }
 
     // a group of chunks (a long read): its halves pass through the coldest slots, so each block may keep only so many. plan: before the group, the p of the last
@@ -113,16 +121,16 @@ struct Rank {
     void plan(int keep, int blocks) {
         std::vector<float> v;
         for (int k = 0; k < blocks * ne; ++k)
-            if (S[(size_t) k] > 0.f) v.push_back(p(k));
+            if (S[(size_t) k] > 0.f && !pin(k)) v.push_back(p(k));
         th = 0.f;
         if ((int) v.size() > keep && keep > 0) std::nth_element(v.begin(), v.begin() + (keep - 1), v.end(), std::greater<float>()), th = v[(size_t) keep - 1];
         want.assign((size_t) blocks, 0);
-        for (int k = 0; k < blocks * ne; ++k) want[(size_t) (k / ne)] += S[(size_t) k] > 0.f && p(k) >= th;
+        for (int k = 0; k < blocks * ne; ++k) want[(size_t) (k / ne)] += S[(size_t) k] > 0.f && !pin(k) && p(k) >= th;
         left = keep;
     }
     int quota(int b) {
         int n = 0;
-        for (int e = 0; e < ne; ++e) n += S[(size_t) b * ne + e] > 0.f && p(b * ne + e) >= th;
+        for (int e = 0; e < ne; ++e) n += S[(size_t) b * ne + e] > 0.f && !pin(b * ne + e) && p(b * ne + e) >= th;
         double rest = 0.;
         for (size_t i = (size_t) b + 1; i < want.size(); ++i) rest += want[i];
         const int q = std::min(ne, std::max(tk, (int) (n * left / std::max(1., n + rest))));
