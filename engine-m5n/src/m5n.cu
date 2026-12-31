@@ -263,6 +263,14 @@ struct Lru {   // from hy4: the slots of one card, the same decisions on both ca
     // M5N_PREFETCH: the slots copied in ahead for the next MoE layer (not yet used), and how many were copied / then used
     std::vector<int> pend, pend_list;
     size_t pf_copies = 0, pf_used = 0;
+    // M5N_FIX (p40): fix[s]: slot s holds a half for good (no copy of it in RAM): it has an owner and stands in slot_of, but is not in `lru`, so no
+    // path can take it; touch(s): slot s is the most recent one (nothing for a fixed slot)
+    std::vector<char> fix;
+    bool fixed(int s) const { return !fix.empty() && fix[(size_t) s]; }
+    void touch(int s) {
+        if (fixed(s)) return;
+        lru.splice(lru.end(), lru, it[(size_t) s]);
+    }
     void init(int slots) {
         owner.assign(slots, -1);
         pend.assign(slots, -1);
@@ -377,6 +385,11 @@ struct Card {
     unsigned long long *lmine = nullptr, *lsend = nullptr, *lrecv = nullptr;
     unsigned lseq = 0;
     uint8_t* hexp = nullptr;   // page-locked [moe layer][expert] halves
+    // M5N_FIX (p40): hxi[key]: the half's place in hexp, -1 for a half that lives in VRAM only (slot fix0 + i for fixkey[i]); empty: every half in RAM,
+    // at its key, as before. hexp_n: the halves in hexp
+    std::vector<int> hxi, fixkey;
+    int fix0 = 0, fixn = 0;
+    size_t hexp_n = 0;
     // M5N_DEVCACHE (20 Dec): the cache decided on the card (DCache), hexp as the kernels see it, a stream for k_cache_copy; dev_live: the
     // card's state is the newer one, host_dirty: the host's Lru is
     bool rk_last = false;      // M5N_RKEEP: experts_pf runs a block's last chunk of the group
@@ -426,6 +439,25 @@ struct Card {
     uint8_t* states = nullptr;     // serving: every GDP block's S and conv state one after the other, as in a snapshot (the blocks' S / conv_st point into it)
     std::vector<float*> snapbuf;   // serving: snapshots of the recurrent states (every GDP block's S, then its conv state)
 };
+
+// M5N_FIX (p40): where half `key` lies in the page-locked RAM (hx) and the same address as the cards see it (hxd). A half that lives in VRAM only has no
+// place there: nobody reads it from RAM (it never misses), and the tables that are filled for every half get the start of hexp
+static inline uint8_t* hx(const Card& K, size_t key) { return K.hexp + (K.hxi.empty() ? key : (size_t) std::max(0, K.hxi[key])) * HALF_EXP; }
+static inline uint8_t* hxd(const Card& K, size_t key) { return K.hexp_d + (K.hxi.empty() ? key : (size_t) std::max(0, K.hxi[key])) * HALF_EXP; }
+static inline bool hx_ram(const Card& K, size_t key) { return K.hxi.empty() || K.hxi[key] >= 0; }
+static std::vector<uint32_t> g_fix_tally;   // M5N_FIX_DUMP: how often each half was picked (card 0's picks; both cards take the same)
+// the fixed slots out of the Lru's list, their halves as their owners (after every Lru::init)
+static void fix_pin(Card& K) {
+    if (!K.fixn) return;
+    Lru& U = K.lru;
+    U.fix.assign((size_t) K.slots, 0);
+    for (int i = 0; i < K.fixn; ++i) {
+        const int s = K.fix0 + i, key = K.fixkey[(size_t) i];
+        U.fix[(size_t) s] = 1, U.owner[(size_t) s] = key, U.slot_of[key] = s;
+        U.lru.erase(U.it[(size_t) s]);
+    }
+    K.host_dirty = K.mir_dirty = true;
+}
 
 struct Shared {   // page-locked mapped: the exchange slots and counters
     float* slot[NC];
@@ -840,6 +872,68 @@ static void load_mtp(Model& M, int c) {
     T.on = true;
 }
 static std::atomic<int> g_dn_emax{0};   // the largest scale exponent byte of the experts' DOWN: k_moe_dns decodes up to 128 (2^1; the file's: 90 .. 125)
+// one expert half of card c as it lies in RAM and in a slot (block il's expert e): UP's nibbles and scales, then DOWN's; the largest DOWN scale byte seen
+static int fill_half(const Model& M, int c, int il, int e, uint8_t* d) {
+    const GTensor& tu = M.g.t(bn(il, "ffn_up_exps.weight"));
+    const GTensor& td = M.g.t(bn(il, "ffn_down_exps.weight"));
+    int emax = 0;
+    uint8_t* uqs = d;
+    uint8_t* usc = d + UP_QS;
+    uint8_t* dqs = d + UP_QS + UP_SC;
+    uint8_t* dsc = dqs + DN_QS;
+    const uint8_t* u = tu.data + ((size_t) e * FE + (size_t) FEC * c) * UPB * 17;
+    for (int r = 0; r < FEC; ++r)
+        for (int b = 0; b < UPB; ++b) {
+            const uint8_t* blk = u + ((size_t) r * UPB + b) * 17;
+            usc[r * UPB + b] = blk[0];
+            std::memcpy(uqs + ((size_t) r * UPB + b) * 16, blk + 1, 16);
+        }
+    const uint8_t* dn = td.data + (size_t) e * LAT * (FE / 32) * 17;
+    if (g_dnc) {   // by columns (m5n_kern.cuh: k_exp_dnc): two rows' nibbles a byte
+        for (int r = 0; r < LAT; r += 2)
+            for (int b = 0; b < DNB; ++b) {
+                const uint8_t* q0 = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
+                const uint8_t* q1 = q0 + (size_t) (FE / 32) * 17;
+                dsc[(size_t) b * LAT + r] = q0[0], dsc[(size_t) b * LAT + r + 1] = q1[0];
+                emax = std::max(emax, (int) std::max(q0[0], q1[0]));
+                uint8_t* o = dqs + (size_t) (32 * b) * (LAT / 2) + r / 2;
+                for (int j = 0; j < 16; ++j, o += LAT / 2) {
+                    const uint8_t a0 = q0[1 + j], a1 = q1[1 + j];
+                    o[0] = (uint8_t) ((a0 & 15) | (a1 << 4)), o[16 * (LAT / 2)] = (uint8_t) ((a0 >> 4) | (a1 & 0xf0));
+                }
+            }
+        return emax;
+    }
+    for (int r = 0; r < LAT; ++r)
+        for (int b = 0; b < DNB; ++b) {
+            const uint8_t* blk = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
+            dsc[r * DNB + b] = blk[0];
+            std::memcpy(dqs + ((size_t) r * DNB + b) * 16, blk + 1, 16);
+        }
+    return emax;
+}
+static int exp_il(const Model& M, int mi) { return mi < M.nmoe ? M.moe_blocks[(size_t) mi] : M.mtp_il; }   // (the MTP head's experts: mi = nmoe)
+static size_t mem_avail() {   // MemAvailable, bytes
+    size_t av = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char l[128];
+        while (std::fgets(l, sizeof l, f))
+            if (std::sscanf(l, "MemAvailable: %zu kB", &av) == 1) break;
+        std::fclose(f);
+    }
+    return av * 1024;
+}
+// M5N_FIX (p40, 28 Dec 2026): a machine with less RAM than both cards' halves (2 x 24.8 GiB here) and more VRAM than the P100s. The most used halves get
+// slots for good and no copy in RAM; only the others lie in the page-locked RAM and pass through the slots that are left. 0: off (every half in RAM, as
+// before); unset: on when the RAM does not hold every half beside 6 GiB; 1 / auto: on; n > 1: on, at most n fixed halves a card.
+static bool fix_mode(size_t all_bytes) {
+    static const bool on = [&] {
+        const char* v = env("M5N_FIX");
+        if (v) return std::string(v) != "0";
+        return mem_avail() < all_bytes + ((size_t) 6 << 30);
+    }();
+    return on;
+}
 // card c's expert halves into page-locked RAM on its node (8 writer threads on the node)
 static void load_experts(Model& M, int c) {
     Card& K = M.cards[c];
@@ -847,10 +941,12 @@ static void load_experts(Model& M, int c) {
     if (M.mtp_il >= 0) eb.push_back(M.mtp_il);
     if (const char* v = env("M5N_DNCOL")) g_dnc = atoi(v) != 0;
     const size_t per = eb.size() * NE * HALF_EXP;
+    if (fix_mode(NC * per)) return;   // (fix_load, once the slots are there)
     {
         const NodeRam local(c, per);
         CK(cudaHostAlloc((void**) &K.hexp, per, cudaHostAllocPortable));
     }
+    K.hexp_n = eb.size() * NE;
     if (const double q = node_share(c, K.hexp, per); q >= 0) std::fprintf(stderr, "m5n: card %d: %.1f GiB of experts in RAM, %.0f %% of them on its own node\n", c, per / 1073741824.0, 100 * q);
     std::vector<std::thread> th;
     const int NW = 8;
@@ -858,50 +954,129 @@ static void load_experts(Model& M, int c) {
         th.emplace_back([&, w]() {
             bind_node(c);
             int emax = 0;
-            for (int mi = 0; mi < (int) eb.size(); ++mi) {
-                const int il = eb[(size_t) mi];
-                const GTensor& tu = M.g.t(bn(il, "ffn_up_exps.weight"));
-                const GTensor& td = M.g.t(bn(il, "ffn_down_exps.weight"));
-                for (int e = w; e < NE; e += NW) {
-                    uint8_t* d = K.hexp + ((size_t) mi * NE + e) * HALF_EXP;
-                    uint8_t* uqs = d;
-                    uint8_t* usc = d + UP_QS;
-                    uint8_t* dqs = d + UP_QS + UP_SC;
-                    uint8_t* dsc = dqs + DN_QS;
-                    const uint8_t* u = tu.data + ((size_t) e * FE + (size_t) FEC * c) * UPB * 17;
-                    for (int r = 0; r < FEC; ++r)
-                        for (int b = 0; b < UPB; ++b) {
-                            const uint8_t* blk = u + ((size_t) r * UPB + b) * 17;
-                            usc[r * UPB + b] = blk[0];
-                            std::memcpy(uqs + ((size_t) r * UPB + b) * 16, blk + 1, 16);
-                        }
-                    const uint8_t* dn = td.data + (size_t) e * LAT * (FE / 32) * 17;
-                    if (g_dnc) {   // by columns (m5n_kern.cuh: k_exp_dnc): two rows' nibbles a byte
-                        for (int r = 0; r < LAT; r += 2)
-                            for (int b = 0; b < DNB; ++b) {
-                                const uint8_t* q0 = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
-                                const uint8_t* q1 = q0 + (size_t) (FE / 32) * 17;
-                                dsc[(size_t) b * LAT + r] = q0[0], dsc[(size_t) b * LAT + r + 1] = q1[0];
-                                emax = std::max(emax, (int) std::max(q0[0], q1[0]));
-                                uint8_t* o = dqs + (size_t) (32 * b) * (LAT / 2) + r / 2;
-                                for (int j = 0; j < 16; ++j, o += LAT / 2) {
-                                    const uint8_t a0 = q0[1 + j], a1 = q1[1 + j];
-                                    o[0] = (uint8_t) ((a0 & 15) | (a1 << 4)), o[16 * (LAT / 2)] = (uint8_t) ((a0 >> 4) | (a1 & 0xf0));
-                                }
-                            }
-                        continue;
-                    }
-                    for (int r = 0; r < LAT; ++r)
-                        for (int b = 0; b < DNB; ++b) {
-                            const uint8_t* blk = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
-                            dsc[r * DNB + b] = blk[0];
-                            std::memcpy(dqs + ((size_t) r * DNB + b) * 16, blk + 1, 16);
-                        }
-                }
-            }
+            for (int mi = 0; mi < (int) eb.size(); ++mi)
+                for (int e = w; e < NE; e += NW) emax = std::max(emax, fill_half(M, c, eb[(size_t) mi], e, hx(K, (size_t) mi * NE + e)));
             for (int v = g_dn_emax.load(); v < emax && !g_dn_emax.compare_exchange_weak(v, emax);) {}
         });
     for (auto& t : th) t.join();
+}
+static std::string g_fix_dump;
+static void fix_dump() {   // M5N_FIX_DUMP=file: "block expert picks" a line, for M5N_FIX_PROFILE
+    if (g_fix_dump.empty() || g_fix_tally.empty()) return;
+    const std::string tmp = g_fix_dump + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "# m5n-fix-profile 1: block expert picks (%d experts a block)\n", NE);
+    for (size_t k = 0; k < g_fix_tally.size(); ++k)
+        if (const uint32_t n = g_fix_tally[k]) std::fprintf(f, "%zu %zu %u\n", k / NE, k % NE, n);
+    std::fclose(f);
+    std::rename(tmp.c_str(), g_fix_dump.c_str());
+}
+// behind the slots: which halves are fixed (the same on both cards), the others into RAM, the fixed ones from the file straight into their slots
+// (a page-locked half a writer thread: no more RAM than that). kvs: the slots under a full context's rows, which lie first in the pool; the
+// fixed slots follow them, and the last M5N_FIX_FREE slots (3072) move: a read borrows its buffers from the pool's end.
+static void fix_load(Model& M, int kvs) {
+    std::vector<int> eb = M.moe_blocks;
+    if (M.mtp_il >= 0) eb.push_back(M.mtp_il);
+    const int total = (int) eb.size() * NE, S = M.cards[0].slots;
+    if (const char* v = env("M5N_FIX_DUMP")) {
+        g_fix_dump = v, g_fix_tally.assign((size_t) (M.nmoe + 1) * NE, 0u);
+        M.cards[0].rank.tally = &g_fix_tally;
+        std::atexit(fix_dump);
+        std::thread([] { for (;;) std::this_thread::sleep_for(std::chrono::seconds(30)), fix_dump(); }).detach();
+    }
+    if (!fix_mode((size_t) NC * total * HALF_EXP)) return;
+    for (const char* k : {"M5N_DEVCACHE", "M5N_PREFETCH"})
+        if (env(k) && atoi(env(k))) throw std::runtime_error(std::string("m5n: ") + k + " needs every half in RAM: not with M5N_FIX");
+    const int free_slots = env("M5N_FIX_FREE") ? std::max(2 * NE + 64, atoi(env("M5N_FIX_FREE"))) : 3072;
+    int F = std::max(0, std::min(total, S - kvs - free_slots));
+    if (const char* v = env("M5N_FIX"); v && atoi(v) > 1) F = std::min(F, atoi(v));
+    const size_t ram = (size_t) NC * (size_t) (total - F) * HALF_EXP, av = mem_avail();
+    const size_t keep = (size_t) (env("M5N_FIX_RAM_FREE") ? std::max(0, atoi(env("M5N_FIX_RAM_FREE"))) : 4096) << 20;
+    std::fprintf(stderr, "m5n: M5N_FIX: %d of %d halves a card fixed in VRAM (slots %d .. %d of %d), %d slots move; %.1f GiB of experts in RAM (all of them: %.1f), %.1f GiB available\n",
+                 F, total, kvs, kvs + F, S, S - kvs - F, ram / 1073741824.0, (double) NC * total * HALF_EXP / 1073741824.0, av / 1073741824.0);
+    if (av && av < ram + keep)
+        throw std::runtime_error("m5n: M5N_FIX: the other halves need " + std::to_string(ram >> 20) + " MiB of RAM and " + std::to_string(keep >> 20) +
+                                 " MiB are to stay free (M5N_FIX_RAM_FREE), but " + std::to_string(av >> 20) + " MiB are available: a lower M5N_FIX_FREE (with a lower M5N_CHUNK / M5N_LM) or a shorter context");
+    // the choice: by the profile's picks (M5N_FIX_PROFILE, a file M5N_FIX_DUMP wrote); without one, and among equals, the same experts of every block
+    std::vector<unsigned long long> cnt((size_t) total, 0ull);
+    size_t got = 0;
+    if (const char* v = env("M5N_FIX_PROFILE")) {
+        std::FILE* f = std::fopen(v, "r");
+        if (!f) throw std::runtime_error(std::string("m5n: M5N_FIX_PROFILE: cannot open ") + v);
+        char l[256];
+        while (std::fgets(l, sizeof l, f)) {
+            long mi = 0, e = 0;
+            unsigned long long n = 0;
+            if (l[0] == '#' || std::sscanf(l, "%ld %ld %llu", &mi, &e, &n) != 3) continue;
+            if (mi < 0 || e < 0 || e >= NE || mi * NE + e >= total) continue;   // (the MTP head's lines when it is off)
+            cnt[(size_t) (mi * NE + e)] += n, ++got;
+        }
+        std::fclose(f);
+        if (!got) throw std::runtime_error(std::string("m5n: M5N_FIX_PROFILE: no \"block expert picks\" lines in ") + v);
+    }
+    std::vector<int> o((size_t) total);
+    for (int k = 0; k < total; ++k) o[(size_t) k] = k;
+    std::stable_sort(o.begin(), o.end(), [&](int a, int b) {
+        if (cnt[(size_t) a] != cnt[(size_t) b]) return cnt[(size_t) a] > cnt[(size_t) b];
+        return a % NE != b % NE ? a % NE < b % NE : a < b;
+    });
+    std::vector<int> fk(o.begin(), o.begin() + F);
+    std::sort(fk.begin(), fk.end());
+    unsigned long long all = 0, in = 0;
+    for (int k = 0; k < total; ++k) all += cnt[(size_t) k];
+    for (const int k : fk) in += cnt[(size_t) k];
+    if (got) std::fprintf(stderr, "m5n: M5N_FIX: the profile (%zu halves with picks): the fixed halves took %.1f %% of its picks\n", got, all ? 100.0 * in / all : 0.0);
+    else std::fprintf(stderr, "m5n: M5N_FIX: no M5N_FIX_PROFILE: the first %d experts of every block (collect one with M5N_FIX_DUMP=file)\n", F / std::max(1, (int) eb.size()));
+    const double t0 = now_s();
+    std::vector<std::thread> th;
+    for (int c = 0; c < NC; ++c)
+        th.emplace_back([&, c]() {
+            bind_node(c);
+            CK(cudaSetDevice(c));
+            Card& K = M.cards[c];
+            K.fix0 = kvs, K.fixn = F, K.fixkey = fk;
+            K.hxi.assign((size_t) total, 0);
+            std::vector<int> slot((size_t) total, -1);
+            for (int i = 0; i < F; ++i) slot[(size_t) fk[(size_t) i]] = kvs + i;
+            size_t n = 0;
+            for (int k = 0; k < total; ++k) K.hxi[(size_t) k] = slot[(size_t) k] >= 0 ? -1 : (int) n++;
+            K.hexp_n = n;
+            const size_t per = std::max<size_t>(1, n) * HALF_EXP;
+            {
+                const NodeRam local(c, per);
+                CK(cudaHostAlloc((void**) &K.hexp, per, cudaHostAllocPortable));
+            }
+            if (const double q = node_share(c, K.hexp, per); q >= 0) std::fprintf(stderr, "m5n: card %d: %.1f GiB of experts in RAM, %.0f %% of them on its own node\n", c, per / 1073741824.0, 100 * q);
+            std::vector<std::thread> tw;
+            const int NW = 8;
+            for (int w = 0; w < NW; ++w)
+                tw.emplace_back([&, w]() {
+                    bind_node(c);
+                    CK(cudaSetDevice(c));
+                    uint8_t* stg = nullptr;
+                    CK(cudaHostAlloc((void**) &stg, HALF_EXP, cudaHostAllocPortable));
+                    int emax = 0;
+                    for (int mi = 0; mi < (int) eb.size(); ++mi)
+                        for (int e = w; e < NE; e += NW) {
+                            const int key = mi * NE + e, sl = slot[(size_t) key];
+                            if (sl < 0) {
+                                emax = std::max(emax, fill_half(M, c, eb[(size_t) mi], e, hx(K, (size_t) key)));
+                                continue;
+                            }
+                            emax = std::max(emax, fill_half(M, c, eb[(size_t) mi], e, stg));
+                            CK(cudaMemcpy(K.pool + (size_t) sl * HALF_EXP, stg, HALF_EXP, cudaMemcpyHostToDevice));
+                        }
+                    CK(cudaFreeHost(stg));
+                    for (int v = g_dn_emax.load(); v < emax && !g_dn_emax.compare_exchange_weak(v, emax);) {}
+                });
+            for (auto& t : tw) t.join();
+            fix_pin(K);
+            K.rank.pinned.assign((size_t) (M.nmoe + 1) * NE, 0);
+            for (const int k : fk) K.rank.pinned[(size_t) k] = 1;
+        });
+    for (auto& t : th) t.join();
+    std::fprintf(stderr, "m5n: M5N_FIX: the experts in %.1f s\n", now_s() - t0);
 }
 
 // ------------------------------------------------------------------ phase 2's exchange: each card's inbox (XR8 x XN 8-byte words) in its
@@ -1301,7 +1476,7 @@ struct Engine {
             const auto [sl, g] = K.pq.front();
             K.pq.pop_front();
             if (K.gen[(size_t) sl] != g || K.lack[(size_t) sl] != 1) continue;
-            CK(cudaMemcpyAsync(K.pool + (size_t) sl * HALF_EXP + UPN, K.hexp + (size_t) K.lru.owner[(size_t) sl] * HALF_EXP + UPN, HALF_EXP - UPN, cudaMemcpyHostToDevice, K.cst));
+            CK(cudaMemcpyAsync(K.pool + (size_t) sl * HALF_EXP + UPN, hx(K, (size_t) K.lru.owner[(size_t) sl]) + UPN, HALF_EXP - UPN, cudaMemcpyHostToDevice, K.cst));
             K.lack[(size_t) sl] = 2;
             K.fly.push_back({sl, g});
             ++k;
@@ -1388,7 +1563,7 @@ struct Engine {
             U.pend[(size_t) s] = mi;
             U.pend_list.push_back(s);
             keep[(size_t) s] = 1;
-            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + ((size_t) mi * NE + pp[k]) * HALF_EXP, HALF_EXP,
+            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, hx(K, (size_t) mi * NE + pp[k]), HALF_EXP,
                                cudaMemcpyHostToDevice, K.cst));
             U.lru.erase(U.it[(size_t) s]);
             U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
@@ -1715,7 +1890,7 @@ struct Engine {
                 Q.km |= (unsigned long long) k << (4 * nq);
                 q[nq++] = k;
             }
-            U.lru.splice(U.lru.end(), U.lru, U.it[(size_t) s]);
+            U.touch(s);
         }
         K.host_dirty = true;   // (M5N_DEVCACHE's copy of the Lru)
         if (!nq) {
@@ -1726,7 +1901,7 @@ struct Engine {
             if (!Q.p[k]) Q.p[k] = K.pool;
         const size_t up = UP_QS + UP_SC;
         for (int i = 0; i < nq; ++i)
-            if (!there[q[i]]) CK(cudaMemcpyAsync((void*) Q.p[q[i]], K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP, up, cudaMemcpyHostToDevice, K.cst));
+            if (!there[q[i]]) CK(cudaMemcpyAsync((void*) Q.p[q[i]], hx(K, (size_t) b.mi * NE + picks[q[i]]), up, cudaMemcpyHostToDevice, K.cst));
         CK(cudaEventRecord(K.evcu, K.cst));
         if (g_dnc && dn_direct) {
             // the copied experts' DOWN straight from the page-locked RAM: only the columns of their hidden units above 0 (~a fifth of
@@ -1736,18 +1911,18 @@ struct Engine {
             exp_up(K, Q, nq, K.xst);
             ExpSet R = Q;
             if (!K.hexp_d) CK(cudaHostGetDevicePointer((void**) &K.hexp_d, K.hexp, 0));
-            for (int i = 0; i < nq; ++i) R.p[q[i]] = K.hexp_d + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP;
+            for (int i = 0; i < nq; ++i) R.p[q[i]] = hxd(K, (size_t) b.mi * NE + picks[q[i]]);
             exp_down(K, R, nq, K.xst);
             CK(cudaEventRecord(K.evexp, K.xst));
             CK(cudaStreamWaitEvent(K.st, K.evexp, 0));
             CK(cudaStreamWaitEvent(K.cst, K.evexp, 0));
             for (int i = 0; i < nq; ++i)
-                CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
+                CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), hx(K, (size_t) b.mi * NE + picks[q[i]]) + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
             K.dn_pending = true;
             return;
         }
         for (int i = 0; i < nq; ++i)
-            CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
+            CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), hx(K, (size_t) b.mi * NE + picks[q[i]]) + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
         CK(cudaEventRecord(K.evcp, K.cst));
         CK(cudaStreamWaitEvent(K.xst, K.evld, 0));
         CK(cudaStreamWaitEvent(K.xst, K.evcu, 0));
@@ -2002,15 +2177,14 @@ struct Engine {
                     if (U.owner[s] >= 0) U.slot_of.erase(U.owner[s]);
                     U.owner[s] = key;
                     U.slot_of[key] = s;
-                    CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + ((size_t) mi * NE + picks[k]) * HALF_EXP, HALF_EXP,
+                    CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, hx(K, (size_t) mi * NE + picks[k]), HALF_EXP,
                                        cudaMemcpyHostToDevice, K.cst));
                     ++U.misses;
                     ms[k] = true;
                 }
             }
             got[k] = s;
-            U.lru.erase(U.it[s]);
-            U.it[s] = U.lru.insert(U.lru.end(), s);
+            U.touch(s);
             P.p[k] = K.pool + (size_t) s * HALF_EXP;
         }
         for (int s : U.pend_list) U.pend[(size_t) s] = -1;   // this layer's prefetched halves: from now on plain slots
@@ -2365,11 +2539,12 @@ struct Engine {
         for (int e = 0; e < NE; ++e) {
             used += sc[(size_t) e] > 0.f;
             auto f = U.slot_of.find(b.mi * NE + e);
-            if (f != U.slot_of.end()) v.push_back({sc[(size_t) e], f->second});
+            if (f != U.slot_of.end() && !U.fixed(f->second)) v.push_back({sc[(size_t) e], f->second});
         }
         std::stable_sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         for (size_t i = 0; i < v.size(); ++i) {
             const int s = v[i].second;
+            if (U.fixed(s)) continue;   // (M5N_FIX: it stays whatever its score)
             const bool use = v[i].first > 0.f;
             if (!use && used < Q) { K.rk[(size_t) s] = -1; continue; }   // (a short turn: what it did not use keeps its place)
             if (use && (int) i < Q) {
@@ -2475,8 +2650,7 @@ struct Engine {
                 U.owner[(size_t) s] = key;
                 U.slot_of[key] = s;
             }
-            U.lru.erase(U.it[(size_t) s]);
-            U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+            U.touch(s);
         }
         if (ranked) rk_layer(K, b, score, Q);
     }
@@ -2574,7 +2748,7 @@ struct Engine {
             for (const int u : gu[(size_t) g]) {
                 const H& x = h[(size_t) u];
                 const int o = ofs[(size_t) u], n = x.n, s = mine[(size_t) u];
-                const uint8_t *ram = K.hexp_d + ((size_t) key0 + used[(size_t) u]) * HALF_EXP, *vr = s >= 0 ? K.pool + (size_t) s * HALF_EXP : P.stg + (size_t) x.stg * UPN;
+                const uint8_t *ram = hxd(K, (size_t) key0 + used[(size_t) u]), *vr = s >= 0 ? K.pool + (size_t) s * HALF_EXP : P.stg + (size_t) x.stg * UPN;
                 ub[u] = vr, db[u] = x.dn == 2 ? ram : vr;
                 if (n <= FEW) { kt[UD].push_back({u, o, n, 0}); continue; }
                 int f = 0;
@@ -2607,7 +2781,7 @@ struct Engine {
                 }
             for (const int u : gu[(size_t) g]) {
                 const H& x = h[(size_t) u];
-                const uint8_t* src = K.hexp + ((size_t) key0 + used[(size_t) u]) * HALF_EXP;
+                const uint8_t* src = hx(K, (size_t) key0 + used[(size_t) u]);
                 const int s = mine[(size_t) u];
                 uint8_t* dst = s >= 0 ? K.pool + (size_t) s * HALF_EXP : P.stg + (size_t) x.stg * UPN;
                 const size_t from = x.up ? UPN : 0, end = x.dn == 0 ? HALF_EXP : UPN;
@@ -2784,7 +2958,7 @@ struct Engine {
             const int half = (int) (gi % 2);
             CK(cudaStreamWaitEvent(K.cst, P.ev_use[half], 0));
             for (const auto& [e, idx] : x.copies)
-                CK(cudaMemcpyAsync(P.stg + ((size_t) half * P.nstg + idx) * HALF_EXP, K.hexp + ((size_t) b.mi * NE + e) * HALF_EXP, HALF_EXP,
+                CK(cudaMemcpyAsync(P.stg + ((size_t) half * P.nstg + idx) * HALF_EXP, hx(K, (size_t) b.mi * NE + e), HALF_EXP,
                                    cudaMemcpyHostToDevice, K.cst));
             CK(cudaEventRecord(P.ev_cp[half], K.cst));
             CK(cudaStreamWaitEvent(K.st, P.ev_cp[half], 0));
@@ -3244,9 +3418,15 @@ struct Engine {
         return lm_even && rem > m && rem < 2 * m ? (rem + 1) / 2 : std::min(rem, m);
     }
     // the most chunks (up to lm) whose rows between blocks fit in half the slots left beside a long context's K/V rows
+    // M5N_FIX: the slots that move are few and hold only the rarely used halves, so a read may take all of them but two blocks' worth (lm_prefetch's
+    // room for this block's missing halves and the next one's); without it half of the slots, as before
+    int borrow_most(const Card& K) const {
+        const int in = (int) K.lru.lru.size();
+        return K.fixn ? std::max(0, in - 2 * NE) : in / 2;
+    }
     int lm_room() const {
         const Card& K = M.cards[0];
-        const int in = (int) K.lru.lru.size(), room = std::min(in / 2, K.slots - K.pf.held - K.kv_top);
+        const int in = (int) K.lru.lru.size(), room = std::min(borrow_most(K), K.slots - K.pf.held - std::max(K.kv_top, K.fix0 + K.fixn));
         int m = lm;
         for (; m > 1; --m) {
             const size_t fl = (size_t) (m - 1) * 5 * K.pf.TC * N + (lm_pipe > 0 && m >= std::max(2, lm_pipe) ? pipe_floats(K.pf.TC) : 0);
@@ -3364,6 +3544,7 @@ struct Engine {
         for (int s = 0; s < K.slots; ++s) slot_new(K, s);
         K.pq.clear();
         U.slot_of.clear(), U.lru.clear(), U.init(K.slots);
+        fix_pin(K);
         K.rank.init(M.nmoe + 1, NE, TK), K.rank.open = false;
         for (int s = 0; s < K.slots; ++s)
             if (K.off[(size_t) s]) U.lru.erase(U.it[(size_t) s]);
@@ -3395,7 +3576,7 @@ struct Engine {
         while (m > 0) {
             HalfRun& r = lmpf_run[c][lmpf_at[c]];
             const int n = std::min(m, r.n);
-            CK(cudaMemcpyAsync(K.pool + (size_t) r.s * HALF_EXP, K.hexp + (size_t) r.k * HALF_EXP, (size_t) n * HALF_EXP, cudaMemcpyHostToDevice, lmpf_st[c]));
+            CK(cudaMemcpyAsync(K.pool + (size_t) r.s * HALF_EXP, hx(K, (size_t) r.k), (size_t) n * HALF_EXP, cudaMemcpyHostToDevice, lmpf_st[c]));
             r.s += n, r.k += n, r.n -= n, m -= n;
             if (!r.n) ++lmpf_at[c];
         }
@@ -3434,8 +3615,7 @@ struct Engine {
             auto f = U.slot_of.find(b.mi * NE + e);
             if (f != U.slot_of.end()) {
                 keep[(size_t) f->second] = 1;
-                U.lru.erase(U.it[(size_t) f->second]);
-                U.it[(size_t) f->second] = U.lru.insert(U.lru.end(), f->second);
+                U.touch(f->second);
             } else
                 miss.push_back(e);
         }
@@ -3478,7 +3658,7 @@ struct Engine {
         const int k = (int) ((bytes + HALF_EXP - 1) / HALF_EXP);
         if (k <= 0) return 0;
         const int top = K.slots - K.pf.held;   // (the slots under a read's own buffers stay theirs)
-        if (k > (int) U.lru.size() / 2 || top - k < K.kv_top) throw std::runtime_error("m5n: a read needs more than half the expert slots (a shorter context, or lower M5N_LM / M5N_CHUNK)");
+        if (k > borrow_most(K) || top - k < std::max(K.kv_top, K.fix0 + K.fixn)) throw std::runtime_error("m5n: a read needs more than half the expert slots (a shorter context, or lower M5N_LM / M5N_CHUNK; with M5N_FIX: a higher M5N_FIX_FREE)");
         part_quiet(K);
         if (shrt & 4) {
             if (K.dev_live) cache_from_dev(K), K.dev_live = false;
@@ -4051,7 +4231,7 @@ struct Engine {
                     if (const int o = U.owner[(size_t) sl]; o >= 0) U.slot_of.erase(o), K.tab[o] = -1;
                     slot_new(K, sl);
                     U.owner[(size_t) sl] = -1;
-                    CK(cudaMemcpyAsync(K.pool + (size_t) sl * HALF_EXP, K.hexp + (size_t) key * HALF_EXP, HALF_EXP, cudaMemcpyHostToDevice, K.cst));
+                    CK(cudaMemcpyAsync(K.pool + (size_t) sl * HALF_EXP, hx(K, (size_t) key), HALF_EXP, cudaMemcpyHostToDevice, K.cst));
                     K.hb.push_back({sl, key, (uint32_t) K.gen[(size_t) sl]});
                     ++U.misses;
                 }
@@ -4070,7 +4250,7 @@ struct Engine {
                     slot_new(K, s);
                     K.tab[b.mi * NE + ue[u]] = s;
                     cp[u] = true, any = true;
-                    if (!direct) CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP + UPN, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP + UPN, HALF_EXP - UPN, cudaMemcpyHostToDevice, K.cst));
+                    if (!direct) CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP + UPN, hx(K, (size_t) b.mi * NE + ue[u]) + UPN, HALF_EXP - UPN, cudaMemcpyHostToDevice, K.cst));
                 }
         for (int u = 0; u < nu; ++u) {
             if (us[u] >= 0) continue;
@@ -4089,13 +4269,12 @@ struct Engine {
             if (tabbed) K.tab[key] = s;
             us[u] = s, cp[u] = true, any = true;
             ++U.misses;
-            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
+            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, hx(K, (size_t) b.mi * NE + ue[u]), first, cudaMemcpyHostToDevice, K.cst));
         }
         CK(cudaEventRecord(K.evcp, K.cst));
         for (int i = 0; i < np; ++i) {   // the most recent in pick order
             const int s = us[uof[i]];
-            U.lru.erase(U.it[(size_t) s]);
-            U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+            U.touch(s);
         }
         if (hits_run && !any) {
             if (K.nparts) part_poll(K), part_fill(K, 1);   // (the bus is free during this block)
@@ -4128,7 +4307,7 @@ struct Engine {
             constexpr int BD = 1024 + 32 * 64;   // the bases the copied experts' DOWN reads
             if (direct) {
                 if (!K.hexp_d) CK(cudaHostGetDevicePointer((void**) &K.hexp_d, K.hexp, 0));
-                for (int u = 0; u < nu; ++u) ((const uint8_t**) (hp + BD))[u] = cp[u] ? K.hexp_d + ((size_t) b.mi * NE + ue[u]) * HALF_EXP : base[u];
+                for (int u = 0; u < nu; ++u) ((const uint8_t**) (hp + BD))[u] = cp[u] ? hxd(K, (size_t) b.mi * NE + ue[u]) : base[u];
             }
             CK(cudaMemcpyAsync(W.d_pack, W.h_pack, direct ? BD + 512 : BD, cudaMemcpyHostToDevice, s));
             const PfExp E{(const uint8_t* const*) W.d_pack, (const int*) (W.d_pack + 512), (const int*) (W.d_pack + 768)};
@@ -4153,7 +4332,7 @@ struct Engine {
                     CK(cudaEventRecord(K.evexp, s));
                     CK(cudaStreamWaitEvent(K.cst, K.evexp, 0));
                     for (int u = 0; u < nu; ++u)
-                        if (cp[u]) CK(cudaMemcpyAsync((void*) (base[u] + first), K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP + first, HALF_EXP - first, cudaMemcpyHostToDevice, K.cst));
+                        if (cp[u]) CK(cudaMemcpyAsync((void*) (base[u] + first), hx(K, (size_t) b.mi * NE + ue[u]) + first, HALF_EXP - first, cudaMemcpyHostToDevice, K.cst));
                     K.dn_pending = true;
                     if (head) {
                         if (!K.evdh) CK(cudaEventCreateWithFlags(&K.evdh, cudaEventDisableTiming));
@@ -4223,7 +4402,7 @@ struct Engine {
         CK(cudaDeviceSynchronize());
         static thread_local uint8_t* h = nullptr;
         if (!h) CK(cudaHostAlloc((void**) &h, HALF_EXP, cudaHostAllocPortable));
-        size_t bad = 0, n = 0, half = 0;
+        size_t bad = 0, n = 0, half = 0, nfix = 0;
         for (size_t sl = 0; sl < (size_t) K.slots; ++sl) {
             const int key = K.lru.owner[sl];
             if (key < 0 || K.off[sl]) continue;
@@ -4232,9 +4411,17 @@ struct Engine {
             const size_t len = K.lack[sl] ? UPN : HALF_EXP;
             CK(cudaMemcpy(h, K.pool + sl * HALF_EXP, len, cudaMemcpyDeviceToHost));
             ++n, half += K.lack[sl] != 0;
-            if (std::memcmp(h, K.hexp + (size_t) key * HALF_EXP, len)) ++bad;
+            if (!hx_ram(K, (size_t) key)) {   // M5N_FIX: no copy in RAM: the half made from the file again
+                static thread_local std::vector<uint8_t> ref;
+                ref.resize(HALF_EXP);
+                fill_half(M, K.c, exp_il(M, key / NE), key % NE, ref.data());
+                if (std::memcmp(h, ref.data(), len)) ++bad;
+                ++nfix;
+                continue;
+            }
+            if (std::memcmp(h, hx(K, (size_t) key), len)) ++bad;
         }
-        std::fprintf(stderr, "m5n: SLOTS card %d: %zu checked (%zu with the UP only), %zu wrong\n", K.c, n, half, bad);
+        std::fprintf(stderr, "m5n: SLOTS card %d: %zu checked (%zu with the UP only, %zu fixed), %zu wrong\n", K.c, n, half, nfix, bad);
     }
     void window_any(int c, int p0, int T) {
         if (!wgraph || dump_layers || g_trace) return window(c, p0, T);
@@ -4902,6 +5089,7 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
         M.cards[c].rank.init(M.nmoe + 1, NE, TK);   // (the MTP head's experts: block nmoe)
         if (M.kvgrow) kv_place(M, M.cards[c], true);
     }
+    fix_load(M, M.kvgrow ? (int) ((kv_place(M, M.cards[0], false) + HALF_EXP - 1) / HALF_EXP) : 0);
     std::fprintf(stderr, "m5n: loaded in %.1f s\n", now_s() - t0);
 }
 static void engine_env(Engine& E) {
